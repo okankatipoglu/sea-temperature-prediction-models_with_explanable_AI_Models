@@ -1,0 +1,334 @@
+# sea surface temperature prediction 
+# Comprehensive SHAP Analysis with SVM Model
+# 1. Required Libraries
+import shap
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import time
+import datetime
+import warnings
+from sklearn.svm import SVR
+from sklearn.model_selection import train_test_split, RandomizedSearchCV
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.metrics import (mean_squared_error, r2_score, 
+                            mean_absolute_error, explained_variance_score)
+from scipy.stats import loguniform, uniform
+
+# Disable warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
+plt.style.use('seaborn')
+
+# 2. Data Loading and Preprocessing
+print("Loading data...")
+df = pd.read_excel('pix8.xlsx')
+
+# Dataset information
+print(f"Dataset shape: {df.shape}")
+print("\nDataset features:")
+print(df.describe().T)
+print("\nMissing values:")
+print(df.isnull().sum())
+
+# Split data
+total_rows = df.shape[0]
+train_rows = int(total_rows * 0.8)
+
+X = df.iloc[:, :-1]
+y = df.iloc[:, -1]
+feature_names = X.columns.tolist()
+target_name = df.columns[-1]
+
+print(f"\nFeatures: {feature_names}")
+print(f"Target variable: {target_name}")
+
+# Scaling
+scaler = MinMaxScaler()
+X_scaled = scaler.fit_transform(X)
+
+# Data split
+X_train_val = X_scaled[:train_rows]
+y_train_val = y[:train_rows]
+X_test = X_scaled[train_rows:]
+y_test = y[train_rows:]
+
+X_train, X_val, y_train, y_val = train_test_split(X_train_val, y_train_val, test_size=0.25, shuffle=False)
+
+print(f"\nTraining set size: {X_train.shape}")
+print(f"Validation set size: {X_val.shape}")
+print(f"Test set size: {X_test.shape}")
+
+# 3. Model Training and Hyperparameter Optimization
+print("\nSVM model training and hyperparameter optimization started...")
+start_time = time.time()
+
+# Hyperparameter distributions
+param_dist = {
+    'C': loguniform(1e-3, 1e3),
+    'epsilon': loguniform(1e-3, 1),
+    'kernel': ['linear', 'rbf', 'poly'],
+    'gamma': ['scale', 'auto'] + list(loguniform(1e-3, 1).rvs(5))
+}
+
+# Base SVM model
+base_model = SVR()
+
+# RandomizedSearchCV for hyperparameter optimization
+random_search = RandomizedSearchCV(
+    estimator=base_model,
+    param_distributions=param_dist,
+    n_iter=30,
+    scoring='neg_mean_squared_error',
+    cv=5,
+    verbose=1,
+    random_state=42,
+    n_jobs=-1
+)
+
+random_search.fit(X_train, y_train)
+
+optimization_time = time.time() - start_time
+print(f"\nOptimization completed! Time: {optimization_time:.2f} seconds")
+print(f"Best parameters: {random_search.best_params_}")
+print(f"Best MSE score: {-random_search.best_score_:.4f}")
+
+# Best model
+print("\nTraining the model with best parameters...")
+best_params = random_search.best_params_.copy()
+best_model = SVR(**best_params)
+best_model.fit(X_train, y_train)
+
+# 4. Model Performance Evaluation
+def evaluate_model(model, X, y, set_name):
+    y_pred = model.predict(X)
+    
+    # Metrics
+    mse = mean_squared_error(y, y_pred)
+    rmse = np.sqrt(mse)
+    mae = mean_absolute_error(y, y_pred)
+    r2 = r2_score(y, y_pred)
+    ev = explained_variance_score(y, y_pred)
+    
+    # Print results
+    print(f"\n{set_name} Set Performance Metrics:")
+    print(f"MSE: {mse:.4f}")
+    print(f"RMSE: {rmse:.4f}")
+    print(f"MAE: {mae:.4f}")
+    print(f"R²: {r2:.4f}")
+    print(f"Explained Variance: {ev:.4f}")
+    
+    return {
+        'Set': set_name,
+        'MSE': mse,
+        'RMSE': rmse,
+        'MAE': mae,
+        'R2': r2,
+        'Explained_Variance': ev,
+        'y_actual': y.values if hasattr(y, 'values') else y,
+        'y_pred': y_pred
+    }
+
+# Performance evaluation
+train_result = evaluate_model(best_model, X_train, y_train, 'Training')
+val_result = evaluate_model(best_model, X_val, y_val, 'Validation')
+test_result = evaluate_model(best_model, X_test, y_test, 'Test')
+
+# Overfitting check
+train_test_r2_diff = train_result['R2'] - test_result['R2']
+print(f"\nTraining-Test R² difference: {train_test_r2_diff:.4f}")
+
+if train_test_r2_diff > 0.2:
+    print("WARNING: The model may be overfitting!")
+else:
+    print("The model is not overfitting; training and test performances are similar.")
+
+# 5. SHAP Analysis (Kernel SHAP)
+print("\nCalculating SHAP values...")
+start_time = time.time()
+
+# Using KernelExplainer for SVM
+sample_size = min(100, X_train.shape[0])  # Max 100 samples
+background = shap.kmeans(X_train, min(30, X_train.shape[0]))  # Reference samples
+explainer = shap.KernelExplainer(best_model.predict, background)
+shap_values = explainer.shap_values(X_test[:sample_size])  # Test sampling
+
+print(f"SHAP calculation time: {time.time() - start_time:.2f} seconds")
+
+# 6. SHAP Plots and Saving
+print("\nGenerating and saving SHAP plots...")
+
+# a. SHAP Summary Plot
+plt.figure(figsize=(12, 8), dpi=900)
+shap.summary_plot(shap_values, X_test[:sample_size], feature_names=feature_names, show=False)
+plt.title(f"SHAP Summary Plot - {target_name} Prediction (SVM)", fontsize=14)
+plt.savefig("SHAP_summary_plot_SVM.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+# b. SHAP Beeswarm Plot
+plt.figure(figsize=(12, 8), dpi=900)
+shap.summary_plot(shap_values, X_test[:sample_size], feature_names=feature_names, plot_type="dot", show=False)
+plt.title(f"SHAP Beeswarm Plot - {target_name} Prediction (SVM)", fontsize=14)
+plt.savefig("SHAP_beeswarm_plot_SVM.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+# c. SHAP Feature Importance (Bar Chart)
+plt.figure(figsize=(12, 8), dpi=900)
+shap_importance = np.abs(shap_values).mean(0)
+indices = np.argsort(shap_importance)
+plt.barh([feature_names[i] for i in indices], shap_importance[indices])
+plt.title(f"SHAP Feature Importance - {target_name} Prediction (SVM)", fontsize=14)
+plt.tight_layout()
+plt.savefig("SHAP_feature_importance_SVM.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+# d. SHAP Dependence Plots
+shap_importance = np.abs(shap_values).mean(0)
+top_indices = np.argsort(shap_importance)[-3:]  # Top 3 features
+for idx in top_indices:
+    feature = feature_names[idx]
+    plt.figure(figsize=(12, 8), dpi=900)
+    shap.dependence_plot(idx, shap_values, X_test[:sample_size], 
+                        feature_names=feature_names, show=False)
+    plt.title(f"SHAP Dependence Plot - {feature} (SVM)", fontsize=14)
+    plt.savefig(f"SHAP_dependence_plot_{feature}_SVM.tif", format="tif", dpi=900, bbox_inches="tight")
+    plt.close()
+
+# e. SHAP Force Plot
+shap.initjs()
+force_plot = shap.force_plot(explainer.expected_value, shap_values[0], 
+                            feature_names=feature_names, matplotlib=True)
+plt.savefig("SHAP_force_plot_SVM.png", dpi=900, bbox_inches='tight')
+plt.close()
+
+# HTML version
+force_plot_html = shap.force_plot(explainer.expected_value, shap_values[:3], 
+                                feature_names=feature_names)
+shap.save_html("SHAP_force_plot_multi_SVM.html", force_plot_html)
+
+print("SHAP plots saved in TIF and HTML formats.")
+
+# 7. Feature Importance Table
+feature_importance = pd.DataFrame({
+    'Feature': feature_names,
+    'SHAP_Value': np.abs(shap_values).mean(0),
+    'Importance_Percentage': 100 * np.abs(shap_values).mean(0) / np.sum(np.abs(shap_values).mean(0))
+}).sort_values('SHAP_Value', ascending=False)
+
+print("\nFeature Importance Ranking:")
+print(feature_importance)
+
+# 8. Save All Results to Excel
+print("\nSaving all results to Excel...")
+timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+excel_file_name = f"SVM_Results_{timestamp}.xlsx"
+
+# Convert metric results to DataFrame
+metric_df = pd.DataFrame([
+    {k: v for k, v in train_result.items() if k not in ['y_actual', 'y_pred']},
+    {k: v for k, v in val_result.items() if k not in ['y_actual', 'y_pred']},
+    {k: v for k, v in test_result.items() if k not in ['y_actual', 'y_pred']}
+])
+
+# Actual vs predicted DataFrames
+train_pred_df = pd.DataFrame({
+    'Set': 'Training',
+    'Actual_Value': train_result['y_actual'],
+    'Predicted_Value': train_result['y_pred'],
+    'Residual': train_result['y_actual'] - train_result['y_pred']
+})
+
+val_pred_df = pd.DataFrame({
+    'Set': 'Validation',
+    'Actual_Value': val_result['y_actual'],
+    'Predicted_Value': val_result['y_pred'],
+    'Residual': val_result['y_actual'] - val_result['y_pred']
+})
+
+test_pred_df = pd.DataFrame({
+    'Set': 'Test',
+    'Actual_Value': test_result['y_actual'],
+    'Predicted_Value': test_result['y_pred'],
+    'Residual': test_result['y_actual'] - test_result['y_pred']
+})
+
+# Combine predictions
+all_predictions_df = pd.concat([train_pred_df, val_pred_df, test_pred_df], ignore_index=True)
+
+# Best parameters DataFrame
+params_df = pd.DataFrame([best_params])
+
+# Feature importance DataFrame
+feature_importance_df = feature_importance.copy()
+
+# Excel writer
+with pd.ExcelWriter(excel_file_name, engine='openpyxl') as writer:
+    metric_df.to_excel(writer, sheet_name='Model_Metrics', index=False)
+    all_predictions_df.to_excel(writer, sheet_name='Predictions', index=False)
+    params_df.to_excel(writer, sheet_name='Best_Parameters', index=False)
+    feature_importance_df.to_excel(writer, sheet_name='Feature_Importance', index=False)
+    
+    # Data info sheet
+    data_info = pd.DataFrame({
+        'Info': ['Total Data Count', 'Training Set Size', 'Validation Set Size', 'Test Set Size', 
+                 'Feature Count', 'Optimization Time (sec)', 'Training-Test R² Difference'],
+        'Value': [total_rows, X_train.shape[0], X_val.shape[0], X_test.shape[0], 
+                 X.shape[1], optimization_time, train_test_r2_diff]
+    })
+    data_info.to_excel(writer, sheet_name='Data_Info', index=False)
+    
+    # Feature names
+    pd.DataFrame({'Feature': feature_names}).to_excel(writer, sheet_name='Features', index=False)
+
+print(f"Results successfully saved to '{excel_file_name}'.")
+
+# 9. Graphical Model Evaluation
+print("\nGenerating evaluation plots...")
+
+# Scatter plot: Actual vs Predicted (Test set)
+plt.figure(figsize=(12, 8), dpi=300)
+plt.scatter(test_result['y_actual'], test_result['y_pred'], alpha=0.7)
+plt.plot([min(test_result['y_actual']), max(test_result['y_actual'])], 
+         [min(test_result['y_actual']), max(test_result['y_actual'])], 'r--')
+plt.xlabel('Actual Values')
+plt.ylabel('Predicted Values')
+plt.title(f'Actual vs Predicted Values - {target_name} (SVM)')
+plt.savefig(f"Actual_vs_Predicted_SVM_{timestamp}.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+# Residual plot (Test set)
+plt.figure(figsize=(12, 8), dpi=300)
+residuals = test_result['y_actual'] - test_result['y_pred']
+plt.scatter(test_result['y_pred'], residuals, alpha=0.7)
+plt.axhline(y=0, color='r', linestyle='--')
+plt.xlabel('Predicted Values')
+plt.ylabel('Residuals (Actual - Predicted)')
+plt.title(f'Residual Plot - {target_name} (SVM)')
+plt.savefig(f"Residual_Plot_SVM_{timestamp}.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+# 10. Overfitting Analysis - Training, Validation, Test comparison
+plt.figure(figsize=(12, 6), dpi=900)
+sets = ['Training', 'Validation', 'Test']
+r2_scores = [train_result['R2'], val_result['R2'], test_result['R2']]
+mse_scores = [train_result['MSE'], val_result['MSE'], test_result['MSE']]
+
+# Subplot 1: R2 comparison
+plt.subplot(1, 2, 1)
+plt.bar(sets, r2_scores, color=['blue', 'green', 'red'])
+plt.title('R² Score Comparison (SVM)')
+plt.ylim(0, 1)
+plt.grid(axis='y', linestyle='--', alpha=0.7)
+
+# Subplot 2: MSE comparison
+plt.subplot(1, 2, 2)
+plt.bar(sets, mse_scores, color=['blue', 'green', 'red'])
+plt.title('MSE Comparison (SVM)')
+plt.grid(axis='y', linestyle='--', alpha=0.7)
+
+plt.tight_layout()
+plt.savefig(f"Overfit_Analysis_SVM_{timestamp}.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+print("\nAll evaluation plots saved.")
+print("\nAll processes completed successfully!")
+

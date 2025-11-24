@@ -1,0 +1,299 @@
+## sea surface temperature prediction
+
+# SHAP Analysis with Random Forest Model
+
+# 1. Required Libraries
+import shap
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import time
+import datetime
+import warnings
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import train_test_split, RandomizedSearchCV
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.metrics import mean_squared_error, r2_score, mean_absolute_error, explained_variance_score
+from scipy.stats import uniform, randint
+
+# Disable warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
+plt.style.use('seaborn')
+
+# 2. Data Loading and Preprocessing (Same as previous code)
+print("Loading data...")
+df = pd.read_excel('pix8.xlsx')
+
+# Dataset information
+print(f"Dataset size: {df.shape}")
+print("\nDataset statistics:")
+print(df.describe().T)
+print("\nNumber of missing values:")
+print(df.isnull().sum())
+
+# Split data
+total_rows = df.shape[0]
+train_rows = int(total_rows * 0.8)
+
+X = df.iloc[:, :-1]
+y = df.iloc[:, -1]
+feature_names = X.columns.tolist()
+target_name = df.columns[-1]
+
+print(f"\nFeatures: {feature_names}")
+print(f"Target variable: {target_name}")
+
+# Scaling
+scaler = MinMaxScaler()
+X_scaled = scaler.fit_transform(X)
+
+# Data splitting
+X_train_val = X_scaled[:train_rows]
+y_train_val = y[:train_rows]
+X_test = X_scaled[train_rows:]
+y_test = y[train_rows:]
+
+X_train, X_val, y_train, y_val = train_test_split(X_train_val, y_train_val, test_size=0.25, shuffle=False)
+
+print(f"\nTraining set size: {X_train.shape}")
+print(f"Validation set size: {X_val.shape}")
+print(f"Test set size: {X_test.shape}")
+
+# 3. Model Training (Same as previous code)
+print("\nModel training started...")
+start_time = time.time()
+
+param_dist = {
+    'n_estimators': randint(50, 200),
+    'max_depth': randint(3, 10),
+    'min_samples_split': randint(2, 10),
+    'min_samples_leaf': randint(1, 5),
+    'max_features': ['sqrt', 'log2', None],
+    'bootstrap': [True, False]
+}
+
+base_model = RandomForestRegressor(random_state=42)
+
+random_search = RandomizedSearchCV(
+    estimator=base_model,
+    param_distributions=param_dist,
+    n_iter=20,
+    scoring='neg_mean_squared_error',
+    cv=5,
+    verbose=1,
+    random_state=42,
+    n_jobs=-1
+)
+
+random_search.fit(X_train, y_train)
+
+optimization_time = time.time() - start_time
+print(f"\nOptimization completed! Time: {optimization_time:.2f} seconds")
+print(f"Best parameters: {random_search.best_params_}")
+print(f"Best MSE score: {-random_search.best_score_:.4f}")
+
+# Best model
+print("\nTraining model with best parameters...")
+best_params = random_search.best_params_.copy()
+best_params['random_state'] = 42
+best_model = RandomForestRegressor(**best_params)
+best_model.fit(X_train, y_train)
+
+# 4. SHAP Analysis
+print("\nCalculating SHAP values...")
+start_time = time.time()
+
+# Using TreeExplainer
+explainer = shap.TreeExplainer(best_model)
+shap_values = explainer.shap_values(X_test)
+
+print(f"SHAP computation time: {time.time() - start_time:.2f} seconds")
+
+# 5. SHAP Visualizations
+print("\nGenerating SHAP plots...")
+
+# a. SHAP Summary Plot
+plt.figure(figsize=(12, 8), dpi=900)
+shap.summary_plot(shap_values, X_test, feature_names=feature_names, show=False)
+plt.title(f"SHAP Summary Plot - {target_name} Prediction", fontsize=14)
+plt.savefig("SHAP_summary_plot_RF.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+# b. SHAP Beeswarm Plot
+plt.figure(figsize=(12, 8), dpi=900)
+shap.summary_plot(shap_values, X_test, feature_names=feature_names, plot_type="dot", show=False)
+plt.title(f"SHAP Beeswarm Plot - {target_name} Prediction", fontsize=14)
+plt.savefig("SHAP_beeswarm_plot_RF.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+# c. SHAP Feature Importance (Bar Chart)
+plt.figure(figsize=(12, 8), dpi=900)
+shap_importance = np.abs(shap_values).mean(0)
+idx = np.argsort(shap_importance)
+plt.barh([feature_names[i] for i in idx], shap_importance[idx])
+plt.title(f"SHAP Feature Importance - {target_name} Prediction", fontsize=14)
+plt.tight_layout()
+plt.savefig("SHAP_feature_importance_RF.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+# d. SHAP Dependence Plot - For top 3 features
+shap_importance = np.abs(shap_values).mean(0)
+top_indices = np.argsort(shap_importance)[-3:]
+for idx in top_indices:
+    feature = feature_names[idx]
+    plt.figure(figsize=(12, 8), dpi=900)
+    shap.dependence_plot(idx, shap_values, X_test, feature_names=feature_names, show=False)
+    plt.title(f"SHAP Dependence Plot - {feature}", fontsize=14)
+    plt.savefig(f"SHAP_dependence_plot_{feature}_RF.tif", format="tif", dpi=900, bbox_inches="tight")
+    plt.close()
+
+# e. SHAP Force Plot - First 3 samples
+shap.initjs()
+force_plot = shap.force_plot(explainer.expected_value[0], shap_values[0], feature_names=feature_names)
+shap.save_html("SHAP_force_plot_1_RF.html", force_plot)
+
+force_plot_multi = shap.force_plot(explainer.expected_value[0], shap_values[:3], feature_names=feature_names)
+shap.save_html("SHAP_force_plot_multi_RF.html", force_plot_multi)
+
+print("SHAP plots saved in 900 dpi TIF format.")
+print("Force plots saved in HTML format.")
+
+# 6. Feature Importance Ranking
+feature_importance = pd.DataFrame({
+    'Feature': feature_names,
+    'Importance_Value': np.abs(shap_values).mean(0),
+    'Importance_Percentage': 100 * np.abs(shap_values).mean(0) / np.sum(np.abs(shap_values).mean(0))
+}).sort_values('Importance_Value', ascending=False)
+
+# Save to Excel
+timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+feature_importance.to_excel(f"Feature_Importance_Ranking_RF_{timestamp}.xlsx", index=False)
+
+print("\nFeature importance ranking:")
+print(feature_importance)
+
+# Function to save all outputs
+def save_all_results(model, X_train, y_train, X_val, y_val, X_test, y_test,
+                    feature_names, target_name, best_params, optimization_time):
+    
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    excel_filename = f"RandomForest_Results_{timestamp}.xlsx"
+    
+    # 1. Evaluate and save metrics
+    def evaluate_and_save(model, X, y, set_name):
+        y_pred = model.predict(X)
+        metrics = {
+            'Set': set_name,
+            'MSE': mean_squared_error(y, y_pred),
+            'RMSE': np.sqrt(mean_squared_error(y, y_pred)),
+            'MAE': mean_absolute_error(y, y_pred),
+            'R2': r2_score(y, y_pred),
+            'Explained_Variance': explained_variance_score(y, y_pred)
+        }
+        predictions = pd.DataFrame({
+            'Actual': y,
+            'Predicted': y_pred,
+            'Difference': y - y_pred
+        })
+        return metrics, predictions
+
+    # Evaluate for all datasets
+    train_metrics, train_pred = evaluate_and_save(model, X_train, y_train, 'Training')
+    val_metrics, val_pred = evaluate_and_save(model, X_val, y_val, 'Validation')
+    test_metrics, test_pred = evaluate_and_save(model, X_test, y_test, 'Test')
+
+    # 2. Write to Excel
+    with pd.ExcelWriter(excel_filename, engine='openpyxl') as writer:
+        
+        pd.DataFrame([train_metrics, val_metrics, test_metrics]).to_excel(
+            writer, sheet_name='Metrics', index=False)
+
+        # Predictions
+        train_pred['Set'] = 'Training'
+        val_pred['Set'] = 'Validation'
+        test_pred['Set'] = 'Test'
+        pd.concat([train_pred, val_pred, test_pred]).to_excel(
+            writer, sheet_name='Predictions', index=False)
+
+        # Model parameters
+        pd.DataFrame([best_params]).to_excel(
+            writer, sheet_name='Model_Parameters', index=False)
+
+        # Feature importance
+        feature_imp = pd.DataFrame({
+            'Feature': feature_names,
+            'Importance': model.feature_importances_
+        }).sort_values('Importance', ascending=False)
+        feature_imp.to_excel(writer, sheet_name='Feature_Importance', index=False)
+
+        # Dataset info
+        info_df = pd.DataFrame({
+            'Info': ['Total Samples', 'Training Samples', 'Validation Samples',
+                     'Test Samples', 'Feature Count', 'Optimization Time (s)'],
+            'Value': [len(X_train)+len(X_val)+len(X_test), len(X_train),
+                     len(X_val), len(X_test), len(feature_names), optimization_time]
+        })
+        info_df.to_excel(writer, sheet_name='Dataset_Info', index=False)
+
+    print(f"\nAll results saved to '{excel_filename}'.")
+
+# Call function
+save_all_results(
+    model=best_model,
+    X_train=X_train,
+    y_train=y_train,
+    X_val=X_val,
+    y_val=y_val,
+    X_test=X_test,
+    y_test=y_test,
+    feature_names=feature_names,
+    target_name=target_name,
+    best_params=best_params,
+    optimization_time=optimization_time
+)
+
+# Save plots
+def save_plots(y_true, y_pred, set_name, timestamp):
+    
+    plt.figure(figsize=(10, 6))
+    plt.scatter(y_true, y_pred, alpha=0.6)
+    plt.plot([min(y_true), max(y_true)], [min(y_true), max(y_true)], 'r--')
+    plt.xlabel('Actual Values')
+    plt.ylabel('Predicted Values')
+    plt.title(f'Actual vs Predicted - {set_name}')
+    plt.savefig(f"Actual_vs_Predicted_{set_name}_{timestamp}.png", dpi=900, bbox_inches='tight')
+    plt.close()
+    
+    residuals = y_true - y_pred
+    plt.figure(figsize=(10, 6))
+    plt.scatter(y_pred, residuals, alpha=0.6)
+    plt.axhline(y=0, color='r', linestyle='--')
+    plt.xlabel('Predicted Values')
+    plt.ylabel('Residuals')
+    plt.title(f'Residual Plot - {set_name}')
+    plt.savefig(f"Residuals_{set_name}_{timestamp}.png", dpi=900, bbox_inches='tight')
+    plt.close()
+
+# Generate all plots
+timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+save_plots(y_train, best_model.predict(X_train), 'Training', timestamp)
+save_plots(y_val, best_model.predict(X_val), 'Validation', timestamp)
+save_plots(y_test, best_model.predict(X_test), 'Test', timestamp)
+
+# Model performance comparison
+plt.figure(figsize=(12, 6))
+sets = ['Training', 'Validation', 'Test']
+r2_scores = [
+    r2_score(y_train, best_model.predict(X_train)),
+    r2_score(y_val, best_model.predict(X_val)),
+    r2_score(y_test, best_model.predict(X_test))
+]
+
+plt.bar(sets, r2_scores, color=['blue', 'green', 'red'])
+plt.title('Model Performance Comparison (R2 Score)')
+plt.ylim(0, 1)
+plt.grid(axis='y', linestyle='--', alpha=0.7)
+plt.savefig(f"Model_Performance_Comparison_{timestamp}.png", dpi=900, bbox_inches='tight')
+plt.close()
+
+print("\nAll plots saved in PNG format.")

@@ -1,0 +1,310 @@
+## sea surface temperature prediction
+
+# SHAP Analysis with CNN Model
+
+import shap 
+import pandas as pd 
+import numpy as np
+import matplotlib.pyplot as plt
+import time
+import datetime
+import warnings
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.metrics import mean_squared_error, r2_score, mean_absolute_error, explained_variance_score
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import Conv1D, MaxPooling1D, Flatten, Dense, Dropout
+from tensorflow.keras.optimizers import Adam
+from tensorflow.keras.callbacks import EarlyStopping
+plt.style.use('seaborn-v0_8')
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+# Load data
+print("Loading data...")
+df = pd.read_excel('pix8.xlsx')
+print(f"Dataset shape: {df.shape}")
+print("\nDataset summary:\n", df.describe().T)
+print("\nMissing values:\n", df.isnull().sum())
+
+# Data splitting and scaling
+X = df.iloc[:, :-1]
+y = df.iloc[:, -1]
+ozellik_isimleri = X.columns.tolist()
+hedef_ismi = df.columns[-1]
+print(f"\nFeatures: {ozellik_isimleri}\nTarget variable: {hedef_ismi}")
+
+scaler = MinMaxScaler()
+X_olcekli = scaler.fit_transform(X)
+egitim_satirlari = int(df.shape[0] * 0.8)
+X_egitim_val = X_olcekli[:egitim_satirlari]
+y_egitim_val = y[:egitim_satirlari]
+X_test = X_olcekli[egitim_satirlari:]
+y_test = y[egitim_satirlari:]
+X_egitim, X_val, y_egitim, y_val = train_test_split(X_egitim_val, y_egitim_val, test_size=0.25, shuffle=False)
+
+# Reshape data for CNN
+X_egitim_cnn = X_egitim.reshape(X_egitim.shape[0], X_egitim.shape[1], 1)
+X_val_cnn = X_val.reshape(X_val.shape[0], X_val.shape[1], 1)
+X_test_cnn = X_test.reshape(X_test.shape[0], X_test.shape[1], 1)
+print(f"\nTraining set: {X_egitim.shape}, Validation set: {X_val.shape}, Test set: {X_test.shape}")
+
+# CNN Model Function
+def create_cnn_model(input_shape, filters=64, kernel_size=3, pool_size=2, dense_units=128, dropout_rate=0.3, learning_rate=0.001):
+    if isinstance(kernel_size, (int, np.integer)):
+        kernel_size = (kernel_size,)
+    if isinstance(pool_size, (int, np.integer)):
+        pool_size = (pool_size,)
+    model = Sequential([
+        Conv1D(filters=filters, kernel_size=kernel_size, activation='relu', input_shape=input_shape),
+        MaxPooling1D(pool_size=pool_size),
+        Flatten(),
+        Dense(dense_units, activation='relu'),
+        Dropout(dropout_rate),
+        Dense(1)
+    ])
+    optimizer = Adam(learning_rate=learning_rate)
+    model.compile(optimizer=optimizer, loss='mse', metrics=['mae'])
+    return model
+
+# Random Search
+print("\nStarting Random Search...")
+start_time = time.time()
+param_options = {
+    'filters': [32, 64, 128, 256],
+    'kernel_size': [2, 3, 4, 5],
+    'pool_size': [2, 3],
+    'dense_units': [64, 128, 256, 512],
+    'dropout_rate': [0.1, 0.2, 0.3, 0.4, 0.5],
+    'learning_rate': [0.0001, 0.0005, 0.001, 0.005],
+    'batch_size': [16, 32, 64],
+    'epochs': [50, 100, 150]
+}
+n_iterations = 20
+best_val_mse = float('inf')
+best_params = {}
+best_model = None
+all_results = []
+
+for i in range(n_iterations):
+    current_params = {key: np.random.choice(values) for key, values in param_options.items()}
+    print(f"\nIteration {i+1}/{n_iterations}\nParameters: {current_params}")
+    model = create_cnn_model(
+        input_shape=(X_egitim.shape[1], 1),
+        filters=current_params['filters'],
+        kernel_size=current_params['kernel_size'],
+        pool_size=current_params['pool_size'],
+        dense_units=current_params['dense_units'],
+        dropout_rate=current_params['dropout_rate'],
+        learning_rate=current_params['learning_rate']
+    )
+    early_stopping = EarlyStopping(monitor='val_loss', patience=10, restore_best_weights=True)
+    history = model.fit(
+        X_egitim_cnn, y_egitim, validation_data=(X_val_cnn, y_val),
+        epochs=current_params['epochs'], batch_size=current_params['batch_size'],
+        callbacks=[early_stopping], verbose=0
+    )
+    val_mse = model.evaluate(X_val_cnn, y_val, verbose=0)[0]
+    print(f"Validation MSE: {val_mse:.4f}")
+    all_results.append({
+        'iteration': i+1, 'params': current_params.copy(),
+        'val_mse': val_mse, 'epochs_trained': len(history.history['loss'])
+    })
+    if val_mse < best_val_mse:
+        best_val_mse = val_mse
+        best_params = current_params.copy()
+        best_model = model
+
+optimization_time = time.time() - start_time
+print(f"\nOptimization completed! Time: {optimization_time:.2f} seconds")
+print(f"Best parameters: {best_params}\nBest MSE: {best_val_mse:.4f}")
+
+# SHAP Analysis
+print("\nComputing SHAP values...")
+start_time = time.time()
+sample_size = min(100, X_test.shape[0])
+background_size = min(30, X_egitim_cnn.shape[0])
+background = X_egitim_cnn[np.random.choice(X_egitim_cnn.shape[0], background_size, replace=False)]
+explainer = shap.DeepExplainer(best_model, background)
+shap_values = explainer.shap_values(X_test_cnn[:sample_size])
+print(f"SHAP computation time: {time.time() - start_time:.2f} seconds")
+
+# Reshape SHAP values
+shap_values_reshaped = np.array(shap_values[0]).reshape(sample_size, -1) if isinstance(shap_values, list) else np.array(shap_values).reshape(sample_size, -1)
+X_test_reshaped = X_test[:sample_size]
+
+# SHAP Visualizations
+print("\nGenerating SHAP plots...")
+plt.figure(figsize=(12, 8), dpi=900)
+shap.summary_plot(shap_values_reshaped, X_test_reshaped, feature_names=ozellik_isimleri, show=False)
+plt.title(f"SHAP Summary Plot - {hedef_ismi} Prediction (CNN)")
+plt.savefig("SHAP_summary_plot_CNN.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+plt.figure(figsize=(12, 8), dpi=900)
+shap.summary_plot(shap_values_reshaped, X_test_reshaped, feature_names=ozellik_isimleri, plot_type="dot", show=False)
+plt.title(f"SHAP Beeswarm Plot - {hedef_ismi} Prediction (CNN)")
+plt.savefig("SHAP_beeswarm_plot_CNN.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+plt.figure(figsize=(12, 8), dpi=900)
+shap_importance = np.abs(shap_values_reshaped).mean(0)
+indeks = np.argsort(shap_importance)
+plt.barh([ozellik_isimleri[i] for i in indeks], shap_importance[indeks])
+plt.title(f"SHAP Feature Importance - {hedef_ismi} Prediction (CNN)")
+plt.savefig("SHAP_feature_importance_CNN.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+top_indices = np.argsort(shap_importance)[-3:]
+for idx in top_indices:
+    feature = ozellik_isimleri[idx]
+    plt.figure(figsize=(12, 8), dpi=900)
+    shap.dependence_plot(idx, shap_values_reshaped, X_test_reshaped, feature_names=ozellik_isimleri, show=False)
+    plt.title(f"SHAP Dependence Plot - {feature} (CNN)")
+    plt.savefig(f"SHAP_dependence_plot_{feature}_CNN.tif", format="tif", dpi=900, bbox_inches="tight")
+    plt.close()
+
+print("SHAP plots saved.")
+
+# Feature Importance Ranking
+feature_importance = pd.DataFrame({
+    'Feature': ozellik_isimleri,
+    'Importance_Value': np.abs(shap_values_reshaped).mean(0),
+    'Importance_Percentage': 100 * np.abs(shap_values_reshaped).mean(0) / np.sum(np.abs(shap_values_reshaped).mean(0))
+}).sort_values('Importance_Value', ascending=False)
+timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+feature_importance.to_excel(f"Feature_Importance_Ranking_CNN_{timestamp}.xlsx", index=False)
+print("\nFeature importance ranking:\n", feature_importance)
+
+# Save All Results
+def save_all_results(model, X_train, y_train, X_val, y_val, X_test, y_test, feature_names, target_name, best_params, optimization_time, cnn=True):
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    excel_filename = f"CNN_Results_{timestamp}.xlsx"
+    
+    def evaluate_and_save(model, X, y, set_name, cnn=True):
+        if cnn:
+            X = X.reshape(X.shape[0], X.shape[1], 1)
+        y_pred = model.predict(X).flatten()
+        metrics = {
+            'Set': set_name,
+            'MSE': mean_squared_error(y, y_pred),
+            'RMSE': np.sqrt(mean_squared_error(y, y_pred)),
+            'MAE': mean_absolute_error(y, y_pred),
+            'R2': r2_score(y, y_pred),
+            'Explained_Variance': explained_variance_score(y, y_pred)
+        }
+        predictions = pd.DataFrame({
+            'Actual': y.values if hasattr(y, 'values') else y,
+            'Predicted': y_pred,
+            'Difference': (y.values if hasattr(y, 'values') else y) - y_pred
+        })
+        return metrics, predictions
+
+    train_metrics, train_pred = evaluate_and_save(model, X_train, y_train, 'Training')
+    val_metrics, val_pred = evaluate_and_save(model, X_val, y_val, 'Validation')
+    test_metrics, test_pred = evaluate_and_save(model, X_test, y_test, 'Test')
+    random_search_df = pd.DataFrame([
+        {**result['params'], 'iteration': result['iteration'], 'val_mse': result['val_mse'], 'epochs_trained': result['epochs_trained']}
+        for result in all_results
+    ])
+
+    with pd.ExcelWriter(excel_filename, engine='openpyxl') as writer:
+        pd.DataFrame([train_metrics, val_metrics, test_metrics]).to_excel(writer, sheet_name='Metrics', index=False)
+        pd.concat([train_pred.assign(Set='Training'), val_pred.assign(Set='Validation'), test_pred.assign(Set='Test')]).to_excel(writer, sheet_name='Predictions', index=False)
+        pd.DataFrame([best_params]).to_excel(writer, sheet_name='Best_Parameters', index=False)
+        random_search_df.to_excel(writer, sheet_name='Random_Search_Results', index=False)
+        feature_importance.to_excel(writer, sheet_name='SHAP_Feature_Importance', index=False)
+        pd.DataFrame({
+            'Info': ['Total Samples', 'Training Samples', 'Validation Samples', 'Test Samples', 'Feature Count', 'Optimization Time (s)', 'Random Search Iterations'],
+            'Value': [len(X_train)+len(X_val)+len(X_test), len(X_train), len(X_val), len(X_test), len(feature_names), optimization_time, n_iterations]
+        }).to_excel(writer, sheet_name='Dataset_Info', index=False)
+    
+    print(f"\nResults saved to '{excel_filename}'.")
+    return train_metrics, val_metrics, test_metrics
+
+train_metrics, val_metrics, test_metrics = save_all_results(
+    best_model, X_egitim, y_egitim, X_val, y_val, X_test, y_test, ozellik_isimleri, hedef_ismi, best_params, optimization_time
+)
+
+# Save Plots
+def save_plots(model, X, y, set_name, timestamp, cnn=True):
+    if cnn:
+        X = X.reshape(X.shape[0], X.shape[1], 1)
+    y_pred = model.predict(X).flatten()
+    y_actual = y.values if hasattr(y, 'values') else y
+    
+    plt.figure(figsize=(10, 6), dpi=900)
+    plt.scatter(y_actual, y_pred, alpha=0.6)
+    plt.plot([min(y_actual), max(y_actual)], [min(y_actual), max(y_actual)], 'r--')
+    plt.xlabel('Actual Values')
+    plt.ylabel('Predicted Values')
+    plt.title(f'Actual vs Predicted - {set_name} (CNN)')
+    plt.savefig(f"Actual_vs_Predicted_{set_name}_CNN_{timestamp}.png", dpi=900, bbox_inches='tight')
+    plt.close()
+    
+    plt.figure(figsize=(10, 6), dpi=900)
+    residuals = y_actual - y_pred
+    plt.scatter(y_pred, residuals, alpha=0.6)
+    plt.axhline(y=0, color='r', linestyle='--')
+    plt.xlabel('Predicted Values')
+    plt.ylabel('Residuals')
+    plt.title(f'Residual Plot - {set_name} (CNN)')
+    plt.savefig(f"Residuals_{set_name}_CNN_{timestamp}.png", dpi=900, bbox_inches='tight')
+    plt.close()
+
+timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+save_plots(best_model, X_egitim, y_egitim, 'Training', timestamp)
+save_plots(best_model, X_val, y_val, 'Validation', timestamp)
+save_plots(best_model, X_test, y_test, 'Test', timestamp)
+
+# Model Performance Comparison
+plt.figure(figsize=(12, 6), dpi=900)
+sets = ['Training', 'Validation', 'Test']
+r2_scores = [train_metrics['R2'], val_metrics['R2'], test_metrics['R2']]
+plt.bar(sets, r2_scores, color=['blue', 'green', 'red'])
+plt.title('Model Performance Comparison (R2 Score) - CNN')
+plt.ylim(0, 1)
+plt.grid(axis='y', linestyle='--', alpha=0.7)
+plt.savefig(f"Model_Performance_Comparison_CNN_{timestamp}.png", dpi=900, bbox_inches='tight')
+plt.close()
+
+# Random Search Results Visualization
+plt.figure(figsize=(14, 6), dpi=900)
+plt.subplot(1, 2, 1)
+iterations = [result['iteration'] for result in all_results]
+mse_scores = [result['val_mse'] for result in all_results]
+plt.plot(iterations, mse_scores, 'o-', color='blue')
+plt.axhline(y=best_val_mse, color='r', linestyle='--', label=f'Best MSE: {best_val_mse:.4f}')
+plt.xlabel('Iteration')
+plt.ylabel('Validation MSE')
+plt.title('Random Search Iterations - CNN')
+plt.legend()
+plt.grid(True)
+
+plt.subplot(1, 2, 2)
+filters_values = [result['params']['filters'] for result in all_results]
+learning_rates = [result['params']['learning_rate'] for result in all_results]
+plt.scatter(filters_values, learning_rates, c=mse_scores, cmap='viridis_r', alpha=0.7)
+plt.colorbar(label='Validation MSE')
+plt.xlabel('Filters')
+plt.ylabel('Learning Rate')
+plt.title('Hyperparameter Distribution - CNN')
+plt.tight_layout()
+plt.savefig(f"Random_Search_Analysis_CNN_{timestamp}.png", dpi=900, bbox_inches='tight')
+plt.close()
+
+# Overfitting Analysis
+print("\n=== MODEL PERFORMANCE ANALYSIS ===")
+print(f"Training R²: {train_metrics['R2']:.4f}")
+print(f"Validation R²: {val_metrics['R2']:.4f}")
+print(f"Test R²: {test_metrics['R2']:.4f}")
+train_test_diff = train_metrics['R2'] - test_metrics['R2']
+print(f"\nTraining-Test R² difference: {train_test_diff:.4f}")
+if train_test_diff > 0.2:
+    print("WARNING: The model may be overfitting!")
+elif train_test_diff < -0.1:
+    print("WARNING: The model may be underfitting!")
+else:
+    print("The model performance looks balanced.")
+
+print("\n=== CNN + SHAP ANALYSIS COMPLETED ===")
+print(f"Total processing time: {(time.time() - start_time + optimization_time):.2f} seconds")

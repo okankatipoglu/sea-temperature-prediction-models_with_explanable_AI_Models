@@ -1,0 +1,318 @@
+
+## sea surface temperature prediction
+
+# SHAP Analysis with Catboost Model
+
+# 1. Load Required Libraries
+import shap
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+import time
+import datetime
+import warnings
+from catboost import CatBoostRegressor, Pool
+from sklearn.model_selection import train_test_split, RandomizedSearchCV
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.metrics import mean_squared_error, r2_score, mean_absolute_error, explained_variance_score
+from scipy.stats import uniform, randint
+
+# Suppress SHAP warnings
+warnings.filterwarnings("ignore", category=FutureWarning)
+
+# Visualization style
+plt.style.use('seaborn')
+
+# 2. Load and Preprocess Data
+print("Loading data...")
+df = pd.read_excel('pix8.xlsx')
+
+print(f"Dataset shape: {df.shape}")
+print("\nDataset summary:")
+print(df.describe().T)
+
+print("\nMissing values:")
+print(df.isnull().sum())
+
+total_rows = df.shape[0]
+train_rows = int(total_rows * 0.8)
+
+X = df.iloc[:, :-1]
+y = df.iloc[:, -1]
+ozellik_isimleri = X.columns.tolist()
+hedef_ismi = df.columns[-1]
+
+print(f"\nFeatures: {ozellik_isimleri}")
+print(f"Target variable: {hedef_ismi}")
+
+# Min-Max Scaling
+scaler = MinMaxScaler()
+X_olcekli = scaler.fit_transform(X)
+
+X_egitim_val = X_olcekli[:train_rows]
+y_egitim_val = y[:train_rows]
+X_test = X_olcekli[train_rows:]
+y_test = y[train_rows:]
+
+X_egitim, X_val, y_egitim, y_val = train_test_split(X_egitim_val, y_egitim_val, test_size=0.25, shuffle=False)
+
+print(f"\nTraining set size: {X_egitim.shape}")
+print(f"Validation set size: {X_val.shape}")
+print(f"Test set size: {X_test.shape}")
+
+# 3. Simplified RandomizedSearchCV (Optimizing Only 3 Critical Parameters)
+print("\nStarting simplified hyperparameter optimization...")
+start_time = time.time()
+
+param_dist = {
+    'learning_rate': uniform(0.01, 0.1),
+    'depth': randint(3, 7),
+    'l2_leaf_reg': uniform(1, 10)
+}
+
+base_model = CatBoostRegressor(
+    loss_function='RMSE',
+    eval_metric='RMSE',
+    early_stopping_rounds=50,
+    verbose=False,
+    iterations=1000,
+    random_seed=42,
+    bagging_temperature=1,
+    leaf_estimation_iterations=10
+)
+
+random_search = RandomizedSearchCV(
+    estimator=base_model,
+    param_distributions=param_dist,
+    n_iter=10,
+    scoring='neg_mean_squared_error',
+    cv=5,
+    verbose=1,
+    random_state=42,
+    n_jobs=-1
+)
+
+random_search.fit(X_egitim, y_egitim)
+
+optimization_time = time.time() - start_time
+print(f"\nOptimization completed! Time: {optimization_time:.2f} seconds")
+print(f"Best parameters: {random_search.best_params_}")
+print(f"Best MSE score: {-random_search.best_score_:.4f}")
+
+# 4. Train Model with Best Parameters
+print("\nTraining model with best parameters...")
+best_params = random_search.best_params_.copy()
+best_params['early_stopping_rounds'] = 50
+best_params['iterations'] = 1000
+best_params['random_seed'] = 42
+best_params['boosting_type'] = 'Plain'
+best_params['bootstrap_type'] = 'Bayesian'
+
+best_model = CatBoostRegressor(**best_params, verbose=100)
+best_model.fit(X_egitim, y_egitim, eval_set=(X_val, y_val), use_best_model=True)
+
+# 5. Model Performance Evaluation
+def model_degerlendirme(model, X, y, set_name):
+    y_tahmin = model.predict(X)
+    
+    mse = mean_squared_error(y, y_tahmin)
+    rmse = np.sqrt(mse)
+    mae = mean_absolute_error(y, y_tahmin)
+    r2 = r2_score(y, y_tahmin)
+    ev = explained_variance_score(y, y_tahmin)
+    
+    print(f"\n{set_name} Set Performance Metrics:")
+    print(f"MSE: {mse:.4f}")
+    print(f"RMSE: {rmse:.4f}")
+    print(f"MAE: {mae:.4f}")
+    print(f"R²: {r2:.4f}")
+    print(f"Explained Variance: {ev:.4f}")
+    
+    return {
+        'Set': set_name,
+        'MSE': mse,
+        'RMSE': rmse,
+        'MAE': mae,
+        'R2': r2,
+        'Explained_Variance': ev,
+        'y_actual': y.values if hasattr(y, 'values') else y,
+        'y_pred': y_tahmin
+    }
+
+print("\nEvaluating model performance...")
+egitim_sonuc = model_degerlendirme(best_model, X_egitim, y_egitim, 'Training')
+dogrulama_sonuc = model_degerlendirme(best_model, X_val, y_val, 'Validation')
+test_sonuc = model_degerlendirme(best_model, X_test, y_test, 'Test')
+
+egitim_test_r2_farki = egitim_sonuc['R2'] - test_sonuc['R2']
+print(f"\nTraining-Test R² difference: {egitim_test_r2_farki:.4f}")
+
+if egitim_test_r2_farki > 0.2:
+    print("WARNING: Model may still be overfitting!")
+else:
+    print("Model is not overfitting; training and test performance are similar.")
+
+# 6. Save Results to Excel
+print("\nSaving results to Excel...")
+
+metrik_df = pd.DataFrame([
+    {k: v for k, v in egitim_sonuc.items() if k not in ['y_actual', 'y_pred']},
+    {k: v for k, v in dogrulama_sonuc.items() if k not in ['y_actual', 'y_pred']},
+    {k: v for k, v in test_sonuc.items() if k not in ['y_actual', 'y_pred']}
+])
+
+egitim_tahminler_df = pd.DataFrame({
+    'Set': 'Training',
+    'Actual_Value': egitim_sonuc['y_actual'],
+    'Predicted_Value': egitim_sonuc['y_pred'],
+    'Difference': egitim_sonuc['y_actual'] - egitim_sonuc['y_pred']
+})
+
+dogrulama_tahminler_df = pd.DataFrame({
+    'Set': 'Validation',
+    'Actual_Value': dogrulama_sonuc['y_actual'],
+    'Predicted_Value': dogrulama_sonuc['y_pred'],
+    'Difference': dogrulama_sonuc['y_actual'] - dogrulama_sonuc['y_pred']
+})
+
+test_tahminler_df = pd.DataFrame({
+    'Set': 'Test',
+    'Actual_Value': test_sonuc['y_actual'],
+    'Predicted_Value': test_sonuc['y_pred'],
+    'Difference': test_sonuc['y_actual'] - test_sonuc['y_pred']
+})
+
+tum_tahminler_df = pd.concat([egitim_tahminler_df, dogrulama_tahminler_df, test_tahminler_df], ignore_index=True)
+
+params_df = pd.DataFrame([best_params])
+
+timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+excel_dosya_adi = f"CatBoost_Results_{timestamp}.xlsx"
+
+with pd.ExcelWriter(excel_dosya_adi, engine='openpyxl') as writer:
+    metrik_df.to_excel(writer, sheet_name='Model_Metrics', index=False)
+    tum_tahminler_df.to_excel(writer, sheet_name='Predictions', index=False)
+    params_df.to_excel(writer, sheet_name='Best_Parameters', index=False)
+    
+    veri_bilgisi = pd.DataFrame({
+        'Info': ['Total Rows', 'Training Size', 'Validation Size', 'Test Size', 
+                 'Feature Count', 'Optimization Time (s)', 'Training-Test R² Difference'],
+        'Value': [total_rows, X_egitim.shape[0], X_val.shape[0], X_test.shape[0], 
+                 X.shape[1], optimization_time, egitim_test_r2_farki]
+    })
+    veri_bilgisi.to_excel(writer, sheet_name='Dataset_Info', index=False)
+    
+    pd.DataFrame({'Feature': ozellik_isimleri}).to_excel(writer, sheet_name='Features', index=False)
+
+print(f"Results saved successfully to '{excel_dosya_adi}'.")
+
+# 7. SHAP Value Calculation
+print("\nCalculating SHAP values...")
+explainer = shap.TreeExplainer(best_model)
+shap_values = explainer.shap_values(X_test)
+print("SHAP values calculated successfully.")
+
+# 8. SHAP Visualizations
+print("\nGenerating SHAP visualizations...")
+
+plt.figure(figsize=(12, 8), dpi=900)
+shap.summary_plot(shap_values, X_test, feature_names=ozellik_isimleri, show=False)
+plt.title(f"SHAP Summary Plot - {hedef_ismi} Prediction", fontsize=14)
+plt.savefig("SHAP_summary_plot.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+plt.figure(figsize=(12, 8), dpi=900)
+shap.summary_plot(shap_values, X_test, feature_names=ozellik_isimleri, plot_type="dot", show=False)
+plt.title(f"SHAP Beeswarm Plot - {hedef_ismi} Prediction", fontsize=14)
+plt.savefig("SHAP_beeswarm_plot.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+plt.figure(figsize=(12, 8), dpi=900)
+shap_importance = np.abs(shap_values).mean(0)
+indeks = np.argsort(shap_importance)
+plt.barh([ozellik_isimleri[i] for i in indeks], shap_importance[indeks])
+plt.title(f"SHAP Feature Importance - {hedef_ismi} Prediction", fontsize=14)
+plt.tight_layout()
+plt.savefig("SHAP_feature_importance.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+top_indices = np.argsort(shap_importance)[-3:]
+for idx in top_indices:
+    feature = ozellik_isimleri[idx]
+    plt.figure(figsize=(12, 8), dpi=900)
+    shap.dependence_plot(idx, shap_values, X_test, feature_names=ozellik_isimleri, show=False)
+    plt.title(f"SHAP Dependence Plot - {feature}", fontsize=14)
+    plt.savefig(f"SHAP_dependence_plot_{feature}.tif", format="tif", dpi=900, bbox_inches="tight")
+    plt.close()
+
+shap.initjs()
+
+force_plot = shap.force_plot(explainer.expected_value, shap_values[0], feature_names=ozellik_isimleri)
+shap.save_html("SHAP_force_plot_1.html", force_plot)
+
+force_plot_multi = shap.force_plot(explainer.expected_value, shap_values[:3], feature_names=ozellik_isimleri)
+shap.save_html("SHAP_force_plot_multi.html", force_plot_multi)
+
+print("SHAP visualizations saved in 900 dpi and HTML formats.")
+
+# 9. Feature Importance Ranking
+feature_importance = pd.DataFrame({
+    'Feature': ozellik_isimleri,
+    'Importance_Value': np.abs(shap_values).mean(0),
+    'Importance_Percentage': 100 * np.abs(shap_values).mean(0) / np.sum(np.abs(shap_values).mean(0))
+})
+feature_importance = feature_importance.sort_values('Importance_Value', ascending=False)
+
+feature_importance.to_excel(f"Feature_Importance_Ranking_{timestamp}.xlsx", index=False)
+
+print(f"\nFeature importance ranking saved: Feature_Importance_Ranking_{timestamp}.xlsx")
+
+print("\nFeature Importance Ranking:")
+for i, row in feature_importance.iterrows():
+    print(f"{i+1}. {row['Feature']}: {row['Importance_Percentage']:.2f}%")
+
+# 10. Graphical Model Evaluation
+plt.figure(figsize=(12, 8), dpi=900)
+plt.scatter(test_sonuc['y_actual'], test_sonuc['y_pred'], alpha=0.7)
+plt.plot([min(test_sonuc['y_actual']), max(test_sonuc['y_actual'])], 
+         [min(test_sonuc['y_actual']), max(test_sonuc['y_actual'])], 'r--')
+plt.xlabel('Actual Values')
+plt.ylabel('Predicted Values')
+plt.title(f'Actual vs Predicted Values - {hedef_ismi}')
+plt.savefig(f"Actual_vs_Predicted_{timestamp}.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+plt.figure(figsize=(12, 8), dpi=900)
+residuals = test_sonuc['y_actual'] - test_sonuc['y_pred']
+plt.scatter(test_sonuc['y_pred'], residuals, alpha=0.7)
+plt.axhline(y=0, color='r', linestyle='--')
+plt.xlabel('Predicted Values')
+plt.ylabel('Residuals (Actual - Predicted)')
+plt.title(f'Residual Plot - {hedef_ismi}')
+plt.savefig(f"Residual_Plot_{timestamp}.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+print("\nEvaluation plots saved.")
+
+# 11. Overfit Analysis
+plt.figure(figsize=(12, 6), dpi=900)
+sets = ['Training', 'Validation', 'Test']
+r2_scores = [egitim_sonuc['R2'], dogrulama_sonuc['R2'], test_sonuc['R2']]
+mse_scores = [egitim_sonuc['MSE'], dogrulama_sonuc['MSE'], test_sonuc['MSE']]
+
+plt.subplot(1, 2, 1)
+plt.bar(sets, r2_scores, color=['blue', 'green', 'red'])
+plt.title('R² Score Comparison')
+plt.ylim(0, 1)
+plt.grid(axis='y', linestyle='--', alpha=0.7)
+
+plt.subplot(1, 2, 2)
+plt.bar(sets, mse_scores, color=['blue', 'green', 'red'])
+plt.title('MSE Comparison')
+plt.grid(axis='y', linestyle='--', alpha=0.7)
+
+plt.tight_layout()
+plt.savefig(f"Overfit_Analysis_{timestamp}.tif", format="tif", dpi=900, bbox_inches="tight")
+plt.close()
+
+print("\nOverfit analysis plot saved.")
